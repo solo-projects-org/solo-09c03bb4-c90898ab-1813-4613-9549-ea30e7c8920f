@@ -110,6 +110,15 @@ class MountRecord(StrictModel):
     pending: list[str]
 
 
+class ConflictPair(StrictModel):
+    """一对按实际 UTC 时刻判定为重叠的装车单（双方单号都列出）。"""
+
+    order_no: str  # 本查询轮对一侧的单号
+    other_order_no: str  # 冲突另一方单号（可能属于别的轮对）
+    dimension: str  # wheelset=同一轮对 / loco_pos=同一机车同一轮位
+    detail: str
+
+
 class WheelsetHistory(StrictModel):
     wheelset_id: str
     ledger_version: int
@@ -118,6 +127,7 @@ class WheelsetHistory(StrictModel):
     pending_count: int
     pending_items: list[PendingItem]
     records: list[MountRecord]
+    conflicts: list[ConflictPair]
 
 
 class ReplaceResult(StrictModel):

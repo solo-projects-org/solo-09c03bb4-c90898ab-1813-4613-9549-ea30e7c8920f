@@ -1,0 +1,10 @@
+# 旧库升级演示专用覆盖文件：把宿主目录 ./data-legacy 绑定挂载为数据目录，
+# 端口改用 8001，避免与主演示（命名卷 + 8000）互相影响。
+# 用法见 scripts/demo-legacy.sh。
+services:
+  wheelset-api:
+    container_name: wheelset-ledger-legacy
+    ports:
+      - "8001:8000"
+    volumes:
+      - ./data-legacy:/data

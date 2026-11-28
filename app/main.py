@@ -39,10 +39,11 @@ async def lifespan(app: FastAPI) -> None:
 
 app = FastAPI(
     title="轮对装车台账与机车累计公里服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
-        "机车累计公里读数按 (机车, UTC 时刻) 补录/更正；装车单整批替换并做"
-        "区间重叠校验；按轮对查询历次装车走行公里与待核区间，单次响应来自同一快照。"
+        "机车累计公里读数按 (机车, UTC 时刻) 补录/更正；装车单整批替换并按实际"
+        " UTC 时刻做区间重叠校验；按轮对查询历次装车走行公里、待核区间与冲突"
+        "双方单号，单次响应来自同一快照。"
     ),
     lifespan=lifespan,
 )
@@ -118,7 +119,7 @@ def put_order_batch(
     "/wheelsets/{wheelset_id}/history",
     response_model=WheelsetHistory,
     tags=["wheelsets"],
-    summary="轮对历次装车走行公里与待核区间（同一已提交快照）",
+    summary="轮对历次装车走行公里、待核区间与冲突双方单号（同一已提交快照）",
 )
 def get_wheelset_history(
     wheelset_id: str,

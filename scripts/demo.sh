@@ -2,6 +2,7 @@
 # 端到端试跑：读数补录/更正 + 装车单整批替换 + 轮对走行公里/待核查询。
 # 用法: BASE=http://localhost:8000 bash scripts/demo.sh
 set -u
+cd "$(dirname "$0")/.."
 BASE="${BASE:-http://localhost:8000}"
 PY="$(command -v python3 || true)"
 
@@ -71,6 +72,18 @@ req PUT /orders/batch '{
      "loaded_at":"2026-01-03T08:00:00Z","unloaded_at":"2026-01-08T08:00:00Z"}
   ]
 }'
+req GET /wheelsets/WS-777/history
+
+say "8. 亚秒误拒回归：整秒卸车 + 同秒稍晚装车，实际不重叠，必须入账（旧版误报 409）"
+# 补一笔亚秒时刻读数，随后读数列表应把它排在同秒整秒之后（按实际时间排序）
+req PUT /readings '{"locomotive":"DF4-1001","read_at":"2026-01-03T08:00:00.500000Z","km":1520}'
+req PUT /orders/batch "$(cat examples/orders-touching-subsecond.json)"
+req GET /wheelsets/WS-777/history
+req GET /locomotives/DF4-1001/readings
+
+say "9. 亚秒漏判回归：整秒装车 + 同秒稍晚才卸车，实际重叠 0.7s，必须 409（旧版会放行入账）"
+req PUT /orders/batch "$(cat examples/orders-overlap-subsecond.json)"
+# 失败沿用原台账：仍是第 8 步的两单
 req GET /wheelsets/WS-777/history
 
 say "完成。"

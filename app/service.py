@@ -3,9 +3,12 @@
 设计要点：
 - 走行公里与待核项在查询时现算，读数表只按 (机车, 时刻) 做单行 upsert，
   改一笔读数不触碰该机车任何装车单，无需重扫。
-- 一次查询在同一个只读快照事务内完成，累计公里与待核项必然来自同一已提交状态。
+- 一次查询在同一个只读快照事务内完成，累计公里、待核项、冲突列表必然
+  来自同一已提交状态。
 - 装车单整批替换在一个写事务内：先删后插再全量校验，任一重叠即回滚，
-  调用方失败后仍读到原台账。
+  调用方失败后仍读到原台账；成功则按新台账出数。
+- 所有参与 SQL 比较/排序/匹配的时刻一律存定宽 UTC 串（canon_store），
+  字典序即实际时间序；API 出参再转回紧凑格式（api_form），格式照旧。
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from __future__ import annotations
 import sqlite3
 
 from .models import (
+    ConflictPair,
     MountRecord,
     OrderIn,
     PendingItem,
@@ -21,10 +25,13 @@ from .models import (
     ReplaceResult,
     WheelsetHistory,
 )
-from .timeutil import canon, now_iso, parse_utc
+from .timeutil import api_form, canon_store, now_iso, parse_utc
 
-# 未卸车的开口区间用远期哨兵值参与重叠比较；规范 UTC 字符串字典序即时间序。
-_OPEN_END = "9999-12-31T23:59:59Z"
+# 未卸车的开口区间用远期哨兵值参与重叠比较；定宽串字典序即时间序。
+_OPEN_END = "9999-12-31T23:59:59.999999Z"
+
+# 冲突待核原因：装车区间与他单重叠，暂缓计入累计里程，待人工核。
+REASON_CONFLICT = "interval_conflict"
 
 
 class LedgerError(Exception):
@@ -48,11 +55,17 @@ def _bump_version(conn: sqlite3.Connection) -> int:
     return get_version(conn)
 
 
+def _fmt_interval(loaded: str, unloaded: str | None) -> str:
+    """库存时刻串 -> 展示用区间（API 紧凑格式；未卸车为开口区间）。"""
+    end = api_form(unloaded) if unloaded is not None else "未卸车"
+    return f"[{api_form(loaded)}, {end})"
+
+
 # ---------- 机车累计公里读数 ----------
 
 def upsert_reading(conn: sqlite3.Connection, payload: ReadingIn) -> ReadingOut:
     """按 (机车, UTC 时刻) 补录或更正一笔读数；不存在则插，存在则改。"""
-    read_at = canon(parse_utc(payload.read_at, "read_at"))
+    read_at = canon_store(parse_utc(payload.read_at, "read_at"))
     stamp = now_iso()
     existing = conn.execute(
         "SELECT 1 FROM readings WHERE locomotive=? AND read_at=?",
@@ -74,16 +87,30 @@ def upsert_reading(conn: sqlite3.Connection, payload: ReadingIn) -> ReadingOut:
         "WHERE locomotive=? AND read_at=?",
         (payload.locomotive, read_at),
     ).fetchone()
-    return ReadingOut(**dict(row))
+    return ReadingOut(
+        locomotive=row["locomotive"],
+        read_at=api_form(row["read_at"]),
+        km=row["km"],
+        updated_at=row["updated_at"],
+    )
 
 
 def list_readings(conn: sqlite3.Connection, locomotive: str) -> list[ReadingOut]:
+    # 定宽存储串字典序即实际时间序，ORDER BY 直接按实际 UTC 时刻排序。
     rows = conn.execute(
         "SELECT locomotive, read_at, km, updated_at FROM readings "
         "WHERE locomotive=? ORDER BY read_at",
         (locomotive,),
     ).fetchall()
-    return [ReadingOut(**dict(r)) for r in rows]
+    return [
+        ReadingOut(
+            locomotive=r["locomotive"],
+            read_at=api_form(r["read_at"]),
+            km=r["km"],
+            updated_at=r["updated_at"],
+        )
+        for r in rows
+    ]
 
 
 # ---------- 装车单整批替换 ----------
@@ -91,7 +118,8 @@ def list_readings(conn: sqlite3.Connection, locomotive: str) -> list[ReadingOut]
 def _overlap_violations(conn: sqlite3.Connection) -> list[str]:
     """全量台账重叠校验：同一轮对、或同一机车同一轮位，装车区间不得相交。
 
-    首尾相接（一单 unloaded_at 等于另一单 loaded_at）允许，故用严格不等号。
+    按实际 UTC 时刻判定（定宽存储串字典序即时间序）；首尾相接
+    （一单 unloaded_at 等于另一单 loaded_at）允许，故用严格不等号。
     未卸车单按开口区间（终点取远期哨兵值）参与判断。
     """
     rows = conn.execute(
@@ -99,10 +127,8 @@ def _overlap_violations(conn: sqlite3.Connection) -> list[str]:
         SELECT a.order_no AS a_no, b.order_no AS b_no,
                a.wheelset_id AS a_ws, b.wheelset_id AS b_ws,
                a.locomotive AS loco, a.wheel_pos AS pos,
-               a.loaded_at AS a_loaded,
-               COALESCE(a.unloaded_at, :open_end) AS a_end,
-               b.loaded_at AS b_loaded,
-               COALESCE(b.unloaded_at, :open_end) AS b_end
+               a.loaded_at AS a_loaded, a.unloaded_at AS a_unloaded,
+               b.loaded_at AS b_loaded, b.unloaded_at AS b_unloaded
         FROM orders a
         JOIN orders b
           ON a.order_no < b.order_no
@@ -110,8 +136,8 @@ def _overlap_violations(conn: sqlite3.Connection) -> list[str]:
                a.wheelset_id = b.wheelset_id
             OR (a.locomotive = b.locomotive AND a.wheel_pos = b.wheel_pos)
          )
-        WHERE a_end > b_loaded
-          AND b_end > a_loaded
+        WHERE COALESCE(a.unloaded_at, :open_end) > b.loaded_at
+          AND COALESCE(b.unloaded_at, :open_end) > a.loaded_at
         ORDER BY a_no, b_no
         """,
         {"open_end": _OPEN_END},
@@ -119,18 +145,16 @@ def _overlap_violations(conn: sqlite3.Connection) -> list[str]:
 
     violations: list[str] = []
     for r in rows:
-        if r["a_ws"] == r["b_ws"]:
-            violations.append(
-                f"轮对 {r['a_ws']} 的装车区间重叠: 单号 {r['a_no']} "
-                f"[{r['a_loaded']}, {r['a_end']}) 与 {r['b_no']} "
-                f"[{r['b_loaded']}, {r['b_end']})"
-            )
-        else:
-            violations.append(
-                f"机车 {r['loco']} 轮位 {r['pos']} 的装车区间重叠: "
-                f"单号 {r['a_no']} [{r['a_loaded']}, {r['a_end']}) 与 "
-                f"{r['b_no']} [{r['b_loaded']}, {r['b_end']})"
-            )
+        scope = (
+            f"轮对 {r['a_ws']}"
+            if r["a_ws"] == r["b_ws"]
+            else f"机车 {r['loco']} 轮位 {r['pos']}"
+        )
+        violations.append(
+            f"{scope} 的装车区间重叠: 单号 {r['a_no']} "
+            f"{_fmt_interval(r['a_loaded'], r['a_unloaded'])} 与 {r['b_no']} "
+            f"{_fmt_interval(r['b_loaded'], r['b_unloaded'])}"
+        )
     return violations
 
 
@@ -143,8 +167,8 @@ def replace_orders(conn: sqlite3.Connection, batch: list[OrderIn]) -> ReplaceRes
             o.locomotive,
             o.wheel_pos,
             o.wheelset_id,
-            canon(parse_utc(o.loaded_at, "loaded_at")),
-            canon(parse_utc(o.unloaded_at, "unloaded_at"))
+            canon_store(parse_utc(o.loaded_at, "loaded_at")),
+            canon_store(parse_utc(o.unloaded_at, "unloaded_at"))
             if o.unloaded_at is not None
             else None,
             stamp,
@@ -175,6 +199,7 @@ def replace_orders(conn: sqlite3.Connection, batch: list[OrderIn]) -> ReplaceRes
 def _reading_km(
     conn: sqlite3.Connection, locomotive: str, read_at: str
 ) -> float | None:
+    # read_at 为库存定宽串，与 readings.read_at 精确匹配（同一实际 UTC 时刻）。
     row = conn.execute(
         "SELECT km FROM readings WHERE locomotive=? AND read_at=?",
         (locomotive, read_at),
@@ -182,14 +207,97 @@ def _reading_km(
     return None if row is None else float(row["km"])
 
 
+# 只核查该轮对的装车单、以及这些单占用的 (机车, 轮位) 上的全部装车单；
+# 只上报至少有一侧属于本查询轮对的冲突对（与“它”有关的冲突）。
+_CONFLICT_SQL = """
+WITH ws_marks AS (
+    SELECT DISTINCT locomotive, wheel_pos FROM orders WHERE wheelset_id = :ws
+),
+pool AS (
+    SELECT order_no, wheelset_id, locomotive, wheel_pos, loaded_at, unloaded_at
+    FROM orders
+    WHERE wheelset_id = :ws
+    UNION
+    SELECT o.order_no, o.wheelset_id, o.locomotive, o.wheel_pos,
+           o.loaded_at, o.unloaded_at
+    FROM orders o
+    JOIN ws_marks m
+      ON m.locomotive = o.locomotive AND m.wheel_pos = o.wheel_pos
+)
+SELECT a.order_no AS a_no, b.order_no AS b_no,
+       a.wheelset_id AS a_ws, b.wheelset_id AS b_ws,
+       a.locomotive AS loco, a.wheel_pos AS pos,
+       a.loaded_at AS a_loaded, a.unloaded_at AS a_unloaded,
+       b.loaded_at AS b_loaded, b.unloaded_at AS b_unloaded
+FROM pool a
+JOIN pool b
+  ON a.order_no < b.order_no
+ AND (
+       a.wheelset_id = b.wheelset_id
+    OR (a.locomotive = b.locomotive AND a.wheel_pos = b.wheel_pos)
+ )
+WHERE (a.wheelset_id = :ws OR b.wheelset_id = :ws)
+  AND COALESCE(a.unloaded_at, :open_end) > b.loaded_at
+  AND COALESCE(b.unloaded_at, :open_end) > a.loaded_at
+ORDER BY a_no, b_no
+"""
+
+
+def _wheelset_conflicts(
+    conn: sqlite3.Connection, wheelset_id: str
+) -> tuple[list[ConflictPair], dict[str, list[str]]]:
+    """按实际 UTC 时刻核查该轮对及关联机车轮位的装车单。
+
+    返回 (冲突对列表, 本查询轮对涉冲突单号 -> 对方单号列表)。
+    新提交批次已过全量校验，正常不会有冲突；这里的冲突主要来自旧库
+    （旧版紧凑串比较在秒边界漏判放进来的亚秒重叠单），升级保留原单后
+    由查询侧识别、暂缓计入累计里程，待人工核。
+    """
+    rows = conn.execute(
+        _CONFLICT_SQL, {"ws": wheelset_id, "open_end": _OPEN_END}
+    ).fetchall()
+    pairs: list[ConflictPair] = []
+    peers: dict[str, list[str]] = {}
+    for r in rows:
+        same_ws = r["a_ws"] == r["b_ws"]
+        if r["a_ws"] == wheelset_id:
+            own, other = r["a_no"], r["b_no"]
+        else:
+            own, other = r["b_no"], r["a_no"]
+        scope = (
+            f"轮对 {r['a_ws']}"
+            if same_ws
+            else f"机车 {r['loco']} 轮位 {r['pos']}"
+        )
+        pairs.append(
+            ConflictPair(
+                order_no=own,
+                other_order_no=other,
+                dimension="wheelset" if same_ws else "loco_pos",
+                detail=(
+                    f"{scope} 的装车区间重叠: 单号 {r['a_no']} "
+                    f"{_fmt_interval(r['a_loaded'], r['a_unloaded'])} 与 "
+                    f"{r['b_no']} {_fmt_interval(r['b_loaded'], r['b_unloaded'])}"
+                ),
+            )
+        )
+        # 属于本查询轮对的每一侧都暂缓计入（同轮对冲突时双方都是本侧）。
+        if r["a_ws"] == wheelset_id:
+            peers.setdefault(r["a_no"], []).append(r["b_no"])
+        if r["b_ws"] == wheelset_id:
+            peers.setdefault(r["b_no"], []).append(r["a_no"])
+    return pairs, peers
+
+
 def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHistory:
-    """同一快照内汇总某轮对历次装车：走行公里现算，待核项逐条列出。"""
+    """同一快照内汇总某轮对历次装车：走行公里现算，待核与冲突逐条列出。"""
     version = get_version(conn)
     rows = conn.execute(
         "SELECT order_no, locomotive, wheel_pos, wheelset_id, loaded_at, unloaded_at "
         "FROM orders WHERE wheelset_id=? ORDER BY loaded_at, order_no",
         (wheelset_id,),
     ).fetchall()
+    conflicts, conflict_peers = _wheelset_conflicts(conn, wheelset_id)
 
     records: list[MountRecord] = []
     pending_items: list[PendingItem] = []
@@ -213,7 +321,7 @@ def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHist
                     locomotive=r["locomotive"],
                     wheel_pos=r["wheel_pos"],
                     reason=reason,
-                    detail=f"缺装车时刻 {r['loaded_at']} 的机车累计公里读数",
+                    detail=f"缺装车时刻 {api_form(r['loaded_at'])} 的机车累计公里读数",
                 )
             )
         if r["unloaded_at"] is None:
@@ -228,7 +336,7 @@ def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHist
                     locomotive=r["locomotive"],
                     wheel_pos=r["wheel_pos"],
                     reason=reason,
-                    detail=f"缺卸车时刻 {r['unloaded_at']} 的机车累计公里读数",
+                    detail=f"缺卸车时刻 {api_form(r['unloaded_at'])} 的机车累计公里读数",
                 )
             )
 
@@ -250,7 +358,26 @@ def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHist
                         ),
                     )
                 )
-            # 核得的公里照常计入（含倒退单）。
+
+        peers = conflict_peers.get(r["order_no"])
+        if peers:
+            # 冲突单：列入待核，暂缓计入累计里程（其他装车照常计入）。
+            pending.append(REASON_CONFLICT)
+            for other in peers:
+                pending_items.append(
+                    PendingItem(
+                        order_no=r["order_no"],
+                        locomotive=r["locomotive"],
+                        wheel_pos=r["wheel_pos"],
+                        reason=REASON_CONFLICT,
+                        detail=(
+                            f"与单号 {other} 的装车区间按实际 UTC 时刻重叠，"
+                            f"该单暂缓计入累计里程，待人工核"
+                        ),
+                    )
+                )
+        elif km is not None:
+            # 核得的公里照常计入（含倒退单）；冲突单在上面的分支被拦下。
             confirmed_total += km
 
         records.append(
@@ -258,8 +385,10 @@ def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHist
                 order_no=r["order_no"],
                 locomotive=r["locomotive"],
                 wheel_pos=r["wheel_pos"],
-                loaded_at=r["loaded_at"],
-                unloaded_at=r["unloaded_at"],
+                loaded_at=api_form(r["loaded_at"]),
+                unloaded_at=api_form(r["unloaded_at"])
+                if r["unloaded_at"] is not None
+                else None,
                 loaded_km=loaded_km,
                 unloaded_km=unloaded_km,
                 km=km,
@@ -275,6 +404,7 @@ def wheelset_history(conn: sqlite3.Connection, wheelset_id: str) -> WheelsetHist
         pending_count=len(pending_items),
         pending_items=pending_items,
         records=records,
+        conflicts=conflicts,
     )
 
 

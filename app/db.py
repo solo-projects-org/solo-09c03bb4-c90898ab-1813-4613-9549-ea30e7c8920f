@@ -63,9 +63,37 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
-    conn.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES ('ledger_version', '0')"
-    )
+    with write_tx(conn) as tx:
+        tx.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('ledger_version', '0')"
+        )
+        migrated = migrate_time_format(tx)
+    if migrated:
+        # 启动日志（docker logs 可见）：旧库升级不改任何业务含义，只补齐时刻串宽度。
+        print(f"wheelset-db: 已将 {migrated} 个旧版紧凑时刻升级为定宽 UTC 存储串，原单保留")
+
+
+def migrate_time_format(conn: sqlite3.Connection) -> int:
+    """旧库升级：紧凑整秒串（20 字符）补齐为定宽存储串（27 字符），返回改写行数。
+
+    旧版 canon 对整秒省略小数部分，存为 '...T08:00:00Z'（20 字符）；
+    定宽存储统一为 '...T08:00:00.000000Z'（27 字符）。纯字符串补齐，
+    表示的 UTC 时刻不变——原装车单、原读数全部保留，旧读数升级后
+    仍按原时刻精确匹配与更正。幂等，可重复执行（升级过的库匹配不到
+    20 字符的行，改写数为 0）。
+    """
+    total = 0
+    for table, columns in (
+        ("readings", ("read_at",)),
+        ("orders", ("loaded_at", "unloaded_at")),
+    ):
+        for col in columns:
+            cur = conn.execute(
+                f"UPDATE {table} SET {col} = substr({col}, 1, 19) || '.000000Z' "
+                f"WHERE {col} IS NOT NULL AND length({col}) = 20"
+            )
+            total += cur.rowcount
+    return total
 
 
 @contextmanager

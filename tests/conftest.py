@@ -49,3 +49,20 @@ T4 = "2026-01-07T08:00:00Z"
 
 def order_no(n: int) -> str:
     return f"MO-{n:04d}"
+
+
+def insert_order_stored(conn, no, loco, pos, ws, loaded, unloaded):
+    """按给定存储串直接插装车单（模拟旧库遗留行，不走新代码的规范化）。"""
+    conn.execute(
+        "INSERT INTO orders(order_no, locomotive, wheel_pos, wheelset_id,"
+        " loaded_at, unloaded_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+        (no, loco, pos, ws, loaded, unloaded, "2026-02-01T00:00:00Z"),
+    )
+
+
+def insert_reading_stored(conn, loco, read_at, km):
+    """按给定存储串直接插读数（模拟旧库遗留行）。"""
+    conn.execute(
+        "INSERT INTO readings(locomotive, read_at, km, updated_at) VALUES(?,?,?,?)",
+        (loco, read_at, km, "2026-02-01T00:00:00Z"),
+    )

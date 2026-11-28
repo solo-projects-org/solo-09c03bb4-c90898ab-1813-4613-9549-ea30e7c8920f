@@ -9,9 +9,23 @@ import pytest
 
 from app import db, service
 from app.models import OrderIn, ReadingIn
-from app.timeutil import parse_utc
+from app.timeutil import canon_store, parse_utc
 
-from .conftest import LOCO, LOCO2, POS, POS2, T1, T2, T3, T4, WS, WS2, order_no
+from .conftest import (
+    LOCO,
+    LOCO2,
+    POS,
+    POS2,
+    T1,
+    T2,
+    T3,
+    T4,
+    WS,
+    WS2,
+    insert_order_stored,
+    insert_reading_stored,
+    order_no,
+)
 
 
 def _order(n, loco=LOCO, pos=POS, ws=WS, loaded=T1, unloaded=T2):
@@ -243,7 +257,7 @@ def test_upsert_same_key_updates_in_place(tmp_db):
         service.upsert_reading(c, _reading(LOCO, T1, 1234.0))
         rows = c.execute(
             "SELECT km FROM readings WHERE locomotive=? AND read_at=?",
-            (LOCO, "2026-01-01T08:00:00Z"),
+            (LOCO, canon_store(parse_utc(T1, "read_at"))),
         ).fetchall()
     assert len(rows) == 1
     assert rows[0]["km"] == 1234.0
@@ -263,7 +277,8 @@ def test_non_utc_input_normalized(tmp_db):
         row = c.execute(
             "SELECT read_at FROM readings WHERE locomotive=?", (LOCO,)
         ).fetchone()
-    assert row["read_at"] == "2026-01-01T08:00:00Z"
+    # 库内一律存定宽 UTC 串（6 位微秒），字典序即实际时间序
+    assert row["read_at"] == "2026-01-01T08:00:00.000000Z"
 
 
 # ---------- 快照与并发 ----------
@@ -326,3 +341,194 @@ def test_history_snapshot_consistent_under_concurrent_correction(tmp_db):
     t.join()
     assert not errors
     assert seen
+
+
+# ---------- 亚秒精度：误拒/漏判回归（按实际 UTC 时刻校验） ----------
+
+W2 = "2026-01-03T08:00:00Z"            # 整秒（与 T2 同一时刻）
+W2_HALF = "2026-01-03T08:00:00.500000Z"  # 同一秒稍晚
+W2_LATE = "2026-01-03T08:00:00.700000Z"  # 同一秒更晚
+
+
+def test_subsecond_load_after_whole_second_unload_allowed(tmp_db):
+    # 误拒回归：前一单整秒卸车，后一单同一秒稍晚装车 —— 实际不重叠，必须入账
+    with db.write_tx(tmp_db) as c:
+        result = service.replace_orders(
+            c,
+            [
+                _order(1, loaded=T1, unloaded=W2),
+                _order(2, loaded=W2_HALF, unloaded=T3),
+            ],
+        )
+    assert result.replaced_orders == 2
+
+
+def test_subsecond_unload_after_whole_second_load_rejected(tmp_db):
+    # 漏判回归：后一单整秒装车，前一单同一秒稍晚才卸车 —— 实际重叠 0.7s，必须拒绝
+    bad = [
+        _order(1, loaded=T1, unloaded=W2_LATE),
+        _order(2, loaded=W2, unloaded=T3),
+    ]
+    with pytest.raises(service.LedgerError) as ei:
+        with db.write_tx(tmp_db) as c:
+            service.replace_orders(c, bad)
+    msg = " ".join(ei.value.violations)
+    assert order_no(1) in msg and order_no(2) in msg
+    # 整批回滚，台账为空
+    with db.read_tx(tmp_db) as c:
+        assert c.execute("SELECT COUNT(*) AS c FROM orders").fetchone()["c"] == 0
+
+
+def test_subsecond_exact_touch_still_allowed(tmp_db):
+    # 同一实际时刻首尾相接（含亚秒精度相等）仍允许
+    with db.write_tx(tmp_db) as c:
+        service.replace_orders(
+            c,
+            [
+                _order(1, loaded=T1, unloaded=W2_HALF),
+                _order(2, loaded=W2_HALF, unloaded=T3),
+            ],
+        )
+
+
+# ---------- 旧库升级：保留原单、冲突识别、读数按原时刻匹配与排序 ----------
+
+L_LOAD = "2026-02-01T08:00:00Z"
+L_UNLOAD_FRAC = "2026-02-03T10:00:00.700000Z"  # 前一单同秒稍晚才卸车
+L_LOAD2 = "2026-02-03T10:00:00Z"               # 后一单整秒装车（旧代码漏判放行）
+L_UNLOAD2 = "2026-02-05T10:00:00Z"
+L_LOAD3 = "2026-02-06T08:00:00Z"
+L_UNLOAD3 = "2026-02-08T08:00:00Z"
+
+
+def _seed_legacy_overlap_db(conn):
+    """旧版紧凑/混合格式直接写库：漏判的亚秒重叠对 + 一笔正常单 + 读数。"""
+    insert_order_stored(conn, "MO-0001", LOCO, POS, WS, L_LOAD, L_UNLOAD_FRAC)
+    insert_order_stored(conn, "MO-0002", LOCO, POS, WS, L_LOAD2, L_UNLOAD2)
+    insert_order_stored(conn, "MO-0003", LOCO, POS, WS, L_LOAD3, L_UNLOAD3)
+    for ts, km in (
+        (L_LOAD, 5000.0),
+        (L_LOAD2, 5799.3),
+        (L_UNLOAD_FRAC, 5800.0),
+        (L_UNLOAD2, 6400.0),
+        (L_LOAD3, 6400.0),
+        (L_UNLOAD3, 6700.0),
+    ):
+        insert_reading_stored(conn, LOCO, ts, km)
+
+
+def test_legacy_upgrade_preserves_orders_and_flags_conflict(tmp_db):
+    with db.write_tx(tmp_db) as c:
+        _seed_legacy_overlap_db(c)
+
+    # 升级：服务重启时 init_db 自动迁移；重复执行必须幂等
+    db.init_db(tmp_db)
+    db.init_db(tmp_db)
+
+    # 原单保留、时刻不变（整秒紧凑串补齐为定宽串，小数串原样）
+    rows = tmp_db.execute(
+        "SELECT order_no, loaded_at, unloaded_at FROM orders ORDER BY order_no"
+    ).fetchall()
+    assert [r["order_no"] for r in rows] == ["MO-0001", "MO-0002", "MO-0003"]
+    assert rows[0]["unloaded_at"] == L_UNLOAD_FRAC
+    assert rows[1]["loaded_at"] == "2026-02-03T10:00:00.000000Z"
+    assert parse_utc(rows[1]["loaded_at"], "t") == parse_utc(L_LOAD2, "t")
+
+    with db.read_tx(tmp_db) as c:
+        hist = service.wheelset_history(c, WS)
+    # 冲突双方单号都列出；两冲突单暂缓计入；正常单 MO-0003 的 300 照常计入
+    assert [(p.order_no, p.other_order_no) for p in hist.conflicts] == [
+        ("MO-0001", "MO-0002")
+    ]
+    assert hist.conflicts[0].dimension == "wheelset"
+    assert hist.confirmed_km_total == pytest.approx(300.0)
+    by_no = {r.order_no: r for r in hist.records}
+    assert by_no["MO-0001"].km == pytest.approx(800.0)
+    assert by_no["MO-0002"].km == pytest.approx(600.7)
+    assert by_no["MO-0001"].pending == ["interval_conflict"]
+    assert by_no["MO-0002"].pending == ["interval_conflict"]
+    assert by_no["MO-0003"].pending == []
+    conflict_items = [p for p in hist.pending_items if p.reason == "interval_conflict"]
+    assert {p.order_no for p in conflict_items} == {"MO-0001", "MO-0002"}
+
+
+def test_legacy_reading_corrected_by_original_instant(tmp_db):
+    # 旧库整秒读数，升级后按原时刻再次提交 -> 更正同一行，不新增
+    with db.write_tx(tmp_db) as c:
+        insert_reading_stored(c, LOCO, "2026-02-01T08:00:00Z", 5000.0)
+    db.init_db(tmp_db)
+    with db.write_tx(tmp_db) as c:
+        out = service.upsert_reading(c, _reading(LOCO, "2026-02-01T08:00:00Z", 5123.0))
+    assert out.read_at == "2026-02-01T08:00:00Z"  # API 时间格式照旧
+    rows = tmp_db.execute(
+        "SELECT read_at, km FROM readings WHERE locomotive=?", (LOCO,)
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["km"] == 5123.0
+    assert rows[0]["read_at"] == "2026-02-01T08:00:00.000000Z"
+
+
+def test_readings_sorted_by_actual_time_mixed_legacy_formats(tmp_db):
+    # 旧库混合格式：同秒的整秒紧凑串与小数串，升级后按实际时间排序
+    with db.write_tx(tmp_db) as c:
+        insert_reading_stored(c, LOCO, "2026-02-03T10:00:00.700000Z", 5800.0)
+        insert_reading_stored(c, LOCO, "2026-02-03T10:00:00Z", 5799.3)
+        insert_reading_stored(c, LOCO, "2026-02-01T08:00:00Z", 5000.0)
+    db.init_db(tmp_db)
+    with db.read_tx(tmp_db) as c:
+        got = [r.read_at for r in service.list_readings(c, LOCO)]
+    assert got == [
+        "2026-02-01T08:00:00Z",
+        "2026-02-03T10:00:00Z",
+        "2026-02-03T10:00:00.700000Z",
+    ]
+
+
+def test_conflict_listed_from_both_wheelsets_and_scoped(tmp_db):
+    # 同一机车轮位上的跨轮对冲突：涉事双方轮对各自查询都能看到冲突双方单号；
+    # 与该轮对无关的他方冲突（MO-0002 x MO-0003）不出现在 WS 的查询里。
+    def stored(ts):
+        return canon_store(parse_utc(ts, "t"))
+
+    with db.write_tx(tmp_db) as c:
+        # A(WS) 与 B(WS2) 在同一 (机车,轮位) 上重叠 0.3s；C(WS3) 与 B 重叠 0.4s，与 A 无关
+        insert_order_stored(c, "MO-0001", LOCO, POS, WS,
+                            stored("2026-02-01T08:00:00Z"), stored("2026-02-03T10:00:00.300000Z"))
+        insert_order_stored(c, "MO-0002", LOCO, POS, WS2,
+                            stored("2026-02-03T10:00:00Z"), stored("2026-02-05T10:00:00.400000Z"))
+        insert_order_stored(c, "MO-0003", LOCO, POS, "WS-999",
+                            stored("2026-02-05T10:00:00Z"), stored("2026-02-07T10:00:00Z"))
+        for ts, km in (
+            ("2026-02-01T08:00:00Z", 100.0),
+            ("2026-02-03T10:00:00Z", 159.0),
+            ("2026-02-03T10:00:00.300000Z", 160.0),
+            ("2026-02-05T10:00:00Z", 299.0),
+            ("2026-02-05T10:00:00.400000Z", 300.0),
+            ("2026-02-07T10:00:00Z", 400.0),
+        ):
+            insert_reading_stored(c, LOCO, stored(ts), km)
+
+    with db.read_tx(tmp_db) as c:
+        h_ws = service.wheelset_history(c, WS)
+        h_ws2 = service.wheelset_history(c, WS2)
+        h_ws3 = service.wheelset_history(c, "WS-999")
+
+    # WS：只列与自己有关的 (MO-0001, MO-0002)，不列 MO-0002 x MO-0003
+    assert [(p.order_no, p.other_order_no) for p in h_ws.conflicts] == [
+        ("MO-0001", "MO-0002")
+    ]
+    assert h_ws.conflicts[0].dimension == "loco_pos"
+    assert h_ws.confirmed_km_total == 0.0  # 唯一一单涉冲突，暂缓计入
+
+    # WS2：两段冲突都列出，本侧单号在前
+    assert [(p.order_no, p.other_order_no) for p in h_ws2.conflicts] == [
+        ("MO-0002", "MO-0001"),
+        ("MO-0002", "MO-0003"),
+    ]
+    assert h_ws2.confirmed_km_total == 0.0
+
+    # WS3：只看到 (MO-0003, MO-0002)
+    assert [(p.order_no, p.other_order_no) for p in h_ws3.conflicts] == [
+        ("MO-0003", "MO-0002")
+    ]
+    assert h_ws3.confirmed_km_total == 0.0
